@@ -262,6 +262,31 @@ class TestBoardItemsSyncCursorExpiration(unittest.TestCase):
         self.assertIn("2", written_ids, "unseen item older than max seen timestamp was skipped")
         self.assertEqual(written_ids.count("1"), 1, "item 1 should not be emitted twice")
 
+    def test_sync_emits_item_updated_during_cursor_recovery(self):
+        """An item emitted before the cursor expired and then updated before the
+        restart re-fetches it must be emitted again with its new version."""
+        item_a_v1 = {"id": "item-a", "board_id": "board_1", "updated_at": "2024-02-01T00:00:00Z", "name": "A"}
+        item_a_v2 = {"id": "item-a", "board_id": "board_1", "updated_at": "2024-07-01T00:00:00Z", "name": "A2"}
+        item_b = {"id": "item-b", "board_id": "board_1", "updated_at": "2024-06-01T00:00:00Z", "name": "B"}
+        batches = [[item_a_v1], MondayCursorExpiredError, [item_b, item_a_v2]]
+        stream = self._make_stream_with_records(batches)
+        stream.child_to_sync = []
+
+        _, _, mock_write_record = self._run_sync(stream, bookmark_date="2024-01-01T00:00:00Z")
+
+        emitted = [
+            (call_args[0][1]["id"], call_args[0][1]["updated_at"], call_args[0][1]["name"])
+            for call_args in mock_write_record.call_args_list
+        ]
+        self.assertEqual(
+            emitted,
+            [
+                ("item-a", "2024-02-01T00:00:00Z", "A"),
+                ("item-b", "2024-06-01T00:00:00Z", "B"),
+                ("item-a", "2024-07-01T00:00:00Z", "A2"),
+            ],
+        )
+
     def test_sync_reduces_duplicates_on_restart(self):
         """On restart, records already written are de-duplicated by ID and
         are not re-emitted."""

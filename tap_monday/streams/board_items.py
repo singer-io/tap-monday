@@ -120,10 +120,12 @@ class BoardItems(IncrementalStream):
         self.url_endpoint = self.get_url_endpoint(parent_obj)
         self._graphql_query = self.get_graphql_query(self.root_field)
         self.update_data_payload(graphql_query=self._graphql_query, parent_obj=parent_obj)
-        # IDs of records already emitted for this board. Carried across
-        # cursor-expiry restarts so records re-fetched from page 1 are not
-        # emitted (or their children synced) twice.
-        emitted_ids: set = set()
+        # (id, updated_at) of records already emitted for this board. Carried
+        # across cursor-expiry restarts so records re-fetched from page 1 are
+        # not emitted (or their children synced) twice. Keying on updated_at as
+        # well as id means an item updated during recovery is emitted again
+        # with its new version instead of being skipped as a duplicate.
+        emitted_versions: set = set()
         restart_count = 0
 
         with metrics.record_counter(self.tap_stream_id) as counter:
@@ -137,10 +139,11 @@ class BoardItems(IncrementalStream):
                         record_timestamp = transformed_record[self.replication_keys[0]]
                         if record_timestamp < bookmark_date:
                             continue
-                        # Skip records already emitted in a previous attempt.
-                        if record["id"] in emitted_ids:
+                        # Skip record versions already emitted in a previous attempt.
+                        record_version = (record["id"], record_timestamp)
+                        if record_version in emitted_versions:
                             continue
-                        emitted_ids.add(record["id"])
+                        emitted_versions.add(record_version)
                         if self.is_selected():
                             write_record(self.tap_stream_id, transformed_record)
                             counter.increment()
