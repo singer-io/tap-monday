@@ -5,11 +5,11 @@ the next page is fetched the API returns HTTP 200 with ``errors[].extensions.cod
 == "CursorException"``.  These tests verify that:
 
   1. ``raise_for_error`` raises ``MondayCursorExpiredError`` for such responses.
-  2. ``BoardItems.sync`` catches the error, resets the cursor, tightens the
-     bookmark filter to the latest seen timestamp, and re-drives pagination to
-     completion without stopping the tap.
+  2. ``BoardItems.sync`` catches the error, resets the cursor, keeps the
+     original bookmark filter, and re-drives pagination to completion without
+     stopping the tap.
   3. Records already written before the cursor expired are not duplicated on
-     the restart (they fall below the updated ``bookmark_date``).
+     the restart (they are de-duplicated by ID).
 """
 
 import unittest
@@ -244,9 +244,27 @@ class TestBoardItemsSyncCursorExpiration(unittest.TestCase):
         self.assertIn("1", written_ids)
         self.assertIn("2", written_ids)
 
+    def test_sync_does_not_skip_unseen_older_items_after_restart(self):
+        """SAC-32699: items_page is not ordered by updated_at, so an item not yet
+        seen may have an older timestamp than the max seen before the cursor
+        expired. Restarting must not filter it out."""
+        item_new = {"id": "1", "board_id": "board_1", "updated_at": "2024-06-01T00:00:00Z", "name": "new"}
+        item_old = {"id": "2", "board_id": "board_1", "updated_at": "2024-03-01T00:00:00Z", "name": "old"}
+        # Attempt 1 sees only item 1 before the cursor expires; the restart
+        # re-fetches from page 1 and returns both items.
+        batches = [[item_new], MondayCursorExpiredError, [item_new, item_old]]
+        stream = self._make_stream_with_records(batches)
+        stream.child_to_sync = []
+
+        _, _, mock_write_record = self._run_sync(stream, bookmark_date="2024-01-01T00:00:00Z")
+
+        written_ids = [call_args[0][1]["id"] for call_args in mock_write_record.call_args_list]
+        self.assertIn("2", written_ids, "unseen item older than max seen timestamp was skipped")
+        self.assertEqual(written_ids.count("1"), 1, "item 1 should not be emitted twice")
+
     def test_sync_reduces_duplicates_on_restart(self):
-        """On restart, bookmark_date is tightened to the max seen timestamp,
-        so records already written are not re-emitted."""
+        """On restart, records already written are de-duplicated by ID and
+        are not re-emitted."""
         # page1 has record with updated_at=2024-02-01
         page1 = [
             {"id": "1", "board_id": "board_1", "updated_at": "2024-02-01T00:00:00Z", "name": "A"},
@@ -263,8 +281,8 @@ class TestBoardItemsSyncCursorExpiration(unittest.TestCase):
         _, _, mock_write_record = self._run_sync(stream, bookmark_date="2024-01-01T00:00:00Z")
 
         written_ids = [call_args[0][1]["id"] for call_args in mock_write_record.call_args_list]
-        # id=1 should NOT be written twice because bookmark was tightened to
-        # 2024-02-01 (exclusive) before the restart.
+        # id=1 should NOT be written twice because it was already emitted
+        # before the restart.
         self.assertEqual(written_ids.count("1"), 1, "Record id=1 should not be duplicated")
         self.assertIn("2", written_ids)
 
