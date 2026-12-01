@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.1
+  * Do not advance board_items bookmark on cursor expiry. [#25](https://github.com/singer-io/tap-monday/pull/25)
+
 ## 1.2.0
   * Inaccessible streams are excluded from the catalog during discovery instead of raising an error. [#24](https://github.com/singer-io/tap-monday/pull/24)
 
