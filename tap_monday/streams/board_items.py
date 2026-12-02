@@ -105,9 +105,11 @@ class BoardItems(IncrementalStream):
         """Override sync to gracefully handle Monday.com cursor expiration.
 
         When the API returns a ``CursorException`` mid-pagination the current
-        cursor is discarded, the bookmark filter is tightened to the latest
-        ``updated_at`` value seen so far (to reduce duplicates), and the query
-        is restarted from the beginning for the current board.
+        cursor is discarded and the query is restarted from the beginning for
+        the current board. The original bookmark filter is kept: ``items_page``
+        is not ordered by ``updated_at``, so items not yet seen may be older
+        than the newest item already emitted. Items already emitted in a
+        previous attempt are de-duplicated by ID.
 
         At most ``MAX_CURSOR_RETRIES`` restarts are allowed per board; if the
         limit is exceeded the error is re-raised so the sync does not loop
@@ -118,15 +120,12 @@ class BoardItems(IncrementalStream):
         self.url_endpoint = self.get_url_endpoint(parent_obj)
         self._graphql_query = self.get_graphql_query(self.root_field)
         self.update_data_payload(graphql_query=self._graphql_query, parent_obj=parent_obj)
-        # IDs of records already emitted whose updated_at equals the current
-        # boundary timestamp (current_max_bookmark_date).  On a cursor-expiry
-        # restart the filter stays inclusive (>=) so that peer records sharing
-        # that timestamp are not lost; this set is used to de-duplicate only
-        # the records that were already written in a previous attempt.
-        # The set is cleared automatically whenever current_max_bookmark_date
-        # advances, and is carried across restarts so de-dupe remains accurate
-        # even after multiple consecutive cursor expiries.
-        emitted_ids_at_max: set = set()
+        # (id, updated_at) of records already emitted for this board. Carried
+        # across cursor-expiry restarts so records re-fetched from page 1 are
+        # not emitted (or their children synced) twice. Keying on updated_at as
+        # well as id means an item updated during recovery is emitted again
+        # with its new version instead of being skipped as a duplicate.
+        emitted_versions: set = set()
         restart_count = 0
 
         with metrics.record_counter(self.tap_stream_id) as counter:
@@ -140,25 +139,17 @@ class BoardItems(IncrementalStream):
                         record_timestamp = transformed_record[self.replication_keys[0]]
                         if record_timestamp < bookmark_date:
                             continue
-                        # Skip records that were already emitted in a previous
-                        # attempt at the boundary timestamp to avoid duplicates
-                        # while keeping the filter inclusive so that not-yet-
-                        # emitted peer records at the same timestamp are not lost.
-                        if (
-                            record_timestamp == bookmark_date
-                            and record["id"] in emitted_ids_at_max
-                        ):
+                        # Skip record versions already emitted in a previous attempt.
+                        record_version = (record["id"], record_timestamp)
+                        if record_version in emitted_versions:
                             continue
+                        emitted_versions.add(record_version)
                         if self.is_selected():
                             write_record(self.tap_stream_id, transformed_record)
                             counter.increment()
-                        # Advance the boundary tracker; clear the de-dupe set
-                        # whenever we move to a strictly later timestamp.
-                        if record_timestamp > current_max_bookmark_date:
-                            current_max_bookmark_date = record_timestamp
-                            emitted_ids_at_max = set()
-                        if record_timestamp == current_max_bookmark_date:
-                            emitted_ids_at_max.add(record["id"])
+                        current_max_bookmark_date = max(
+                            current_max_bookmark_date, record_timestamp
+                        )
                         for child in self.child_to_sync:
                             try:
                                 child.sync(
@@ -194,20 +185,17 @@ class BoardItems(IncrementalStream):
                         )
                     LOGGER.warning(
                         "Cursor expired for stream '%s' while paginating board '%s' "
-                        "(restart %d/%d). Restarting query using latest bookmark: %s",
+                        "(restart %d/%d). Restarting query from the first page "
+                        "using bookmark: %s",
                         self.tap_stream_id,
                         parent_obj.get("id") if parent_obj else "unknown",
                         restart_count,
                         MAX_CURSOR_RETRIES,
-                        current_max_bookmark_date,
+                        bookmark_date,
                     )
-                    # Tighten the bookmark to the furthest point reached so that
-                    # records already safely in the past are not re-processed.
-                    # emitted_ids_at_max is intentionally kept so that records
-                    # already emitted at the new bookmark boundary are de-duped
-                    # on the next pass without dropping peers at the same timestamp.
-                    if current_max_bookmark_date > bookmark_date:
-                        bookmark_date = current_max_bookmark_date
+                    # Do not advance bookmark_date here: items are not returned
+                    # in updated_at order, so unseen items may be older than
+                    # current_max_bookmark_date (SAC-32699).
                     # Reset cursor so the next iteration starts a fresh query
                     self.cursor = None
                     self.update_data_payload(self._graphql_query, parent_obj)
