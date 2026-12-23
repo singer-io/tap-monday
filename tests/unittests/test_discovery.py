@@ -569,7 +569,7 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         """Instantiate a stream with a mock client that either succeeds or raises 403."""
         client = _make_mock_client()
         if forbidden:
-            client.probe_request.side_effect = MondayForbiddenError("403 Forbidden")
+            client.make_request.side_effect = MondayForbiddenError("403 Forbidden")
         stream_cls = STREAMS[stream_name]
         return stream_cls(client=client)
 
@@ -583,7 +583,7 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
 
     def test_graphql_internal_error_returns_false(self):
         stream = self._make_stream_instance("account")
-        stream.client.probe_request.side_effect = MondayGraphQLInternalError("INTERNAL_SERVER_ERROR")
+        stream.client.make_request.side_effect = MondayGraphQLInternalError("INTERNAL_SERVER_ERROR")
         self.assertFalse(stream.check_access())
 
     def test_child_stream_always_returns_true(self):
@@ -591,13 +591,13 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         # board_columns has parent="boards"
         child_stream = self._make_stream_instance("board_columns", forbidden=True)
         self.assertTrue(child_stream.check_access())
-        # Even though probe_request would raise 403, it should never be called
-        child_stream.client.probe_request.assert_not_called()
+        # Even though make_request would raise 403, it should never be called
+        child_stream.client.make_request.assert_not_called()
 
     def test_check_access_makes_request_for_parent(self):
         stream = self._make_stream_instance("audit_event_catalogue", forbidden=False)
         stream.check_access()
-        stream.client.probe_request.assert_called_once()
+        stream.client.make_request.assert_called_once()
 
     def test_check_access_logs_warning_on_forbidden(self):
         stream = self._make_stream_instance("account", forbidden=True)

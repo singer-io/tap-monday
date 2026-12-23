@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.2
+  * Added retry transient errors (HTTP 429/500/503 and a GraphQL 200 `INTERNAL_SERVER_ERROR`/`API_TEMPORARILY_BLOCKED`) during discovery access checks . [#26](https://github.com/singer-io/tap-monday/pull/26)
+
 ## 1.2.1
   * Do not advance board_items bookmark on cursor expiry. [#25](https://github.com/singer-io/tap-monday/pull/25)
 

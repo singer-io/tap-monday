@@ -98,7 +98,7 @@ class BaseStream(ABC):
         self.update_params()
         body = json.dumps({"query": f"query {{ {root_bare} {{ {self.check_access_fields} }} }}"})
         try:
-            self.client.probe_request(self.http_method, url, self.params, self.headers, body=body)
+            self.client.make_request(self.http_method, url, self.params, self.headers, body=body)
             return True
         except MondayForbiddenError:
             LOGGER.warning(
@@ -108,7 +108,7 @@ class BaseStream(ABC):
             return False
         except MondayGraphQLInternalError:
             LOGGER.warning(
-                "Stream '%s' returned a server error during access check — "
+                "Stream '%s' kept returning a server error during access check after retries — "
                 "this likely indicates a missing app installation or insufficient permissions. "
                 "Excluding from catalog.",
                 self.__class__.__name__,

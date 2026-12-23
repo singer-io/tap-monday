@@ -36,11 +36,12 @@ class PlatformApi(IncrementalStream):
         self.update_params()
         body = _json.dumps({"query": "query { platform_api { daily_limit { total } } }"})
         try:
-            self.client.probe_request(self.http_method, url, self.params, self.headers, body=body)
+            self.client.make_request(self.http_method, url, self.params, self.headers, body=body)
         except (MondayForbiddenError, MondayGraphQLInternalError):
             LOGGER.warning(
                 "Stream 'platform_api': field 'daily_limit' is not supported for this "
-                "Monday plan removing it from the catalog. Sync will continue without it."
+                "Monday plan (confirmed after retries) removing it from the catalog. "
+                "Sync will continue without it."
             )
             schema.get("properties", {}).pop("daily_limit", None)
             field_metadata[:] = [

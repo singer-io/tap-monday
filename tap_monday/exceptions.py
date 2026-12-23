@@ -73,11 +73,17 @@ class MondayInternalServerError(MondayBackoffError):
     pass
 
 
-class MondayGraphQLInternalError(MondayError):
-    """Raised when the Monday.com GraphQL API returns an INTERNAL_SERVER_ERROR extension code
-    on an otherwise HTTP-200 response. This is distinct from MondayInternalServerError
-    (HTTP 500) and typically indicates a plan restriction or unsupported feature
-    rather than a transient server failure, so it is not retried by backoff.
+class MondayGraphQLInternalError(MondayBackoffError):
+    """Raised when the Monday.com GraphQL API returns a transient platform error
+    code ("INTERNAL_SERVER_ERROR" or "API_TEMPORARILY_BLOCKED") on an otherwise
+    HTTP-200 response. Per monday.com's documentation
+    (https://developer.monday.com/api-reference/docs/error-handling), these
+    represent the same "something went wrong, retry after a short period"
+    condition as MondayInternalServerError (HTTP 500), just surfaced through
+    GraphQL's partial-response model instead of a transport-level 500, so it
+    IS retried by backoff like MondayInternalServerError. If retries are
+    exhausted, callers treat the affected stream/field as inaccessible, since a
+    persistent failure most likely indicates a plan restriction.
     """
     pass
 
