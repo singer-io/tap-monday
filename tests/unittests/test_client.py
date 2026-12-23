@@ -7,6 +7,7 @@ from tap_monday.client import Client, raise_for_error, get_retry_after
 from tap_monday.exceptions import (
     ERROR_CODE_EXCEPTION_MAPPING,
     MondayError,
+    MondayApiTemporarilyBlockedError,
     MondayForbiddenError,
     MondayGraphQLInternalError,
     MondayRateLimitError,
@@ -52,10 +53,11 @@ class TestRaiseForError(unittest.TestCase):
             MondayGraphQLInternalError
         ),
         (
-            "GraphQL 200 API_TEMPORARILY_BLOCKED is retryable, not permanent",
+            "GraphQL 200 API_TEMPORARILY_BLOCKED is retryable, not permanent, and kept distinct "
+            "from INTERNAL_SERVER_ERROR so it is never treated as per-stream 'no access'",
             200,
             {"errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]},
-            MondayGraphQLInternalError
+            MondayApiTemporarilyBlockedError
         ),
         (
             "GraphQL 200 UserUnauthorizedException is a permission error",
@@ -200,6 +202,26 @@ class TestClientMakeRequest(unittest.TestCase):
             })] * 5,
             None,
             MondayGraphQLInternalError
+        ),
+        (
+            "Retry after GraphQL 200 API_TEMPORARILY_BLOCKED then success",
+            [
+                MockResponse(200, {
+                    "errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]
+                }),
+                MockResponse(200, {"data": {"result": "ok"}})
+            ],
+            {"data": {"result": "ok"}},
+            None
+        ),
+        (
+            "Repeated GraphQL 200 API_TEMPORARILY_BLOCKED exhausts retries and raises a distinct "
+            "exception from MondayGraphQLInternalError",
+            [MockResponse(200, {
+                "errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]
+            })] * 5,
+            None,
+            MondayApiTemporarilyBlockedError
         ),
     ])
     def test_client_make_request(self, name, side_effects, expected_result, expected_exception):

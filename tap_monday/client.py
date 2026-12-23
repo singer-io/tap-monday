@@ -11,6 +11,7 @@ from singer import get_logger, metrics
 from tap_monday.exceptions import (
     ERROR_CODE_EXCEPTION_MAPPING,
     MondayError,
+    MondayApiTemporarilyBlockedError,
     MondayCursorExpiredError,
     MondayForbiddenError,
     MondayGraphQLInternalError,
@@ -30,18 +31,26 @@ REQUEST_TIMEOUT = 300
 # MondayError — they must surface loudly instead of being silently retried or
 # treated as "no access".
 #
-# Two categories get special handling because we've observed them delivered at
+# Three categories get special handling because we've observed them delivered at
 # HTTP 200 in practice even though the docs list some under other statuses:
 #  - Permission errors: behave like 403 (no access to the resource). Not retried.
-#  - Transient platform errors: the doc explicitly says to retry these, so they
-#    map to MondayGraphQLInternalError which backoff retries like HTTP 500.
+#  - INTERNAL_SERVER_ERROR: the doc explicitly says to retry this, and it's
+#    scoped to the specific query being made, so after retries are exhausted
+#    callers may reasonably treat the probed stream/field as inaccessible.
+#  - API_TEMPORARILY_BLOCKED: also retried, but it's an account/platform-wide
+#    outage, NOT specific to the probed stream/field — it must NOT be treated
+#    as "no access" after retries are exhausted, or discovery would silently
+#    prune accessible streams during an unrelated outage. Kept as a distinct
+#    exception type from MondayGraphQLInternalError for this reason.
 GRAPHQL_PERMISSION_ERROR_CODES = {
     "UserUnauthorizedException",
     "USER_ACCESS_DENIED",
     "missingRequiredPermissions",
 }
-GRAPHQL_RETRYABLE_ERROR_CODES = {
+GRAPHQL_INTERNAL_ERROR_CODES = {
     "INTERNAL_SERVER_ERROR",
+}
+GRAPHQL_TEMPORARY_BLOCK_ERROR_CODES = {
     "API_TEMPORARILY_BLOCKED",
 }
 
@@ -93,8 +102,10 @@ def raise_for_error(response: requests.Response) -> None:
             error_code = response_json["errors"][0].get("extensions", {}).get("code", "")
             if error_code in GRAPHQL_PERMISSION_ERROR_CODES:
                 exc = MondayForbiddenError
-            elif error_code in GRAPHQL_RETRYABLE_ERROR_CODES:
+            elif error_code in GRAPHQL_INTERNAL_ERROR_CODES:
                 exc = MondayGraphQLInternalError
+            elif error_code in GRAPHQL_TEMPORARY_BLOCK_ERROR_CODES:
+                exc = MondayApiTemporarilyBlockedError
         raise exc(message, response) from None
 
 def get_retry_after(exception_info):
@@ -177,9 +188,10 @@ class Client:
         sync requests and discovery access checks (check_access,
         prune_inaccessible_fields), so both retry transient failures the same
         way — including a temporary MondayGraphQLInternalError (2xx
-        INTERNAL_SERVER_ERROR/API_TEMPORARILY_BLOCKED) and MondayRateLimitError
-        (429) — instead of discovery crashing or a stream being silently
-        excluded on the first hit.
+        INTERNAL_SERVER_ERROR), MondayApiTemporarilyBlockedError (2xx
+        API_TEMPORARILY_BLOCKED), and MondayRateLimitError (429) — instead of
+        discovery crashing or a stream being silently excluded on the first
+        hit.
         """
         params = params or {}
         headers = headers or {}
@@ -198,6 +210,7 @@ class Client:
             MondayInternalServerError,
             MondayServiceUnavailableError,
             MondayGraphQLInternalError,
+            MondayApiTemporarilyBlockedError,
         ),
         max_tries=5,
         factor=2,
