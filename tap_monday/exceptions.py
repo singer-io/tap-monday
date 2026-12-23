@@ -73,11 +73,33 @@ class MondayInternalServerError(MondayBackoffError):
     pass
 
 
-class MondayGraphQLInternalError(MondayError):
-    """Raised when the Monday.com GraphQL API returns an INTERNAL_SERVER_ERROR extension code
-    on an otherwise HTTP-200 response. This is distinct from MondayInternalServerError
-    (HTTP 500) and typically indicates a plan restriction or unsupported feature
-    rather than a transient server failure, so it is not retried by backoff.
+class MondayGraphQLInternalError(MondayBackoffError):
+    """Raised when the Monday.com GraphQL API returns a per-request transient
+    error code ("INTERNAL_SERVER_ERROR") on an otherwise HTTP-200 response.
+    Per monday.com's documentation
+    (https://developer.monday.com/api-reference/docs/error-handling), this
+    represents the same "something went wrong, retry after a short period"
+    condition as MondayInternalServerError (HTTP 500), just surfaced through
+    GraphQL's partial-response model instead of a transport-level 500, so it
+    IS retried by backoff like MondayInternalServerError. If retries are
+    exhausted, callers treat the affected stream/field as inaccessible, since
+    a persistent failure scoped to that specific query most likely indicates a
+    plan restriction.
+    """
+    pass
+
+
+class MondayApiTemporarilyBlockedError(MondayBackoffError):
+    """Raised when the Monday.com GraphQL API returns the "API_TEMPORARILY_BLOCKED"
+    extension code on an otherwise HTTP-200 response. Per monday.com's
+    documentation, this means "there is an issue with the API and usage has
+    temporarily been blocked" — an account/platform-wide outage, not something
+    specific to the stream or field being queried. It IS retried by backoff
+    like MondayGraphQLInternalError, but unlike it, callers must NOT treat a
+    persistent failure as "no access" for the probed stream/field: doing so
+    would silently prune accessible streams from the catalog during an
+    unrelated platform outage. After retries are exhausted this must propagate
+    so discovery fails loudly instead of producing an incomplete catalog.
     """
     pass
 

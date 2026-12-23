@@ -17,6 +17,8 @@ Covers:
   11. Access checks: inaccessible streams excluded from catalog.
   12. Access checks: child streams removed when parent is excluded.
   13. Access checks: MondayForbiddenError raised when all parent streams blocked.
+  14. PlatformApi.prune_inaccessible_fields(): scoped errors prune the field;
+      a platform-wide API_TEMPORARILY_BLOCKED outage propagates instead.
 """
 
 import json
@@ -27,7 +29,11 @@ from unittest.mock import MagicMock, patch
 from singer.catalog import Catalog
 
 from tap_monday.discover import discover, _apply_access_checks, _prune_inaccessible_children
-from tap_monday.exceptions import MondayForbiddenError, MondayGraphQLInternalError
+from tap_monday.exceptions import (
+    MondayApiTemporarilyBlockedError,
+    MondayForbiddenError,
+    MondayGraphQLInternalError,
+)
 from tap_monday.schema import get_schemas, get_abs_path
 from tap_monday.streams import STREAMS
 
@@ -569,7 +575,7 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         """Instantiate a stream with a mock client that either succeeds or raises 403."""
         client = _make_mock_client()
         if forbidden:
-            client.probe_request.side_effect = MondayForbiddenError("403 Forbidden")
+            client.make_request.side_effect = MondayForbiddenError("403 Forbidden")
         stream_cls = STREAMS[stream_name]
         return stream_cls(client=client)
 
@@ -583,21 +589,31 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
 
     def test_graphql_internal_error_returns_false(self):
         stream = self._make_stream_instance("account")
-        stream.client.probe_request.side_effect = MondayGraphQLInternalError("INTERNAL_SERVER_ERROR")
+        stream.client.make_request.side_effect = MondayGraphQLInternalError("INTERNAL_SERVER_ERROR")
         self.assertFalse(stream.check_access())
+
+    def test_api_temporarily_blocked_propagates_instead_of_excluding_stream(self):
+        """A platform-wide API_TEMPORARILY_BLOCKED outage is not stream-specific —
+        after retries are exhausted it must propagate so discovery fails loudly,
+        instead of being silently treated as "no access" like
+        MondayGraphQLInternalError (which is scoped to the probed stream/field)."""
+        stream = self._make_stream_instance("account")
+        stream.client.make_request.side_effect = MondayApiTemporarilyBlockedError("API_TEMPORARILY_BLOCKED")
+        with self.assertRaises(MondayApiTemporarilyBlockedError):
+            stream.check_access()
 
     def test_child_stream_always_returns_true(self):
         """Child streams skip the HTTP probe and always return True."""
         # board_columns has parent="boards"
         child_stream = self._make_stream_instance("board_columns", forbidden=True)
         self.assertTrue(child_stream.check_access())
-        # Even though probe_request would raise 403, it should never be called
-        child_stream.client.probe_request.assert_not_called()
+        # Even though make_request would raise 403, it should never be called
+        child_stream.client.make_request.assert_not_called()
 
     def test_check_access_makes_request_for_parent(self):
         stream = self._make_stream_instance("audit_event_catalogue", forbidden=False)
         stream.check_access()
-        stream.client.probe_request.assert_called_once()
+        stream.client.make_request.assert_called_once()
 
     def test_check_access_logs_warning_on_forbidden(self):
         stream = self._make_stream_instance("account", forbidden=True)
@@ -605,6 +621,55 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
             result = stream.check_access()
             self.assertFalse(result)
             mock_logger.warning.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# 14 – PlatformApi.prune_inaccessible_fields()
+# ---------------------------------------------------------------------------
+
+class TestPlatformApiPruneInaccessibleFields(unittest.TestCase):
+    """PlatformApi.prune_inaccessible_fields() must only prune 'daily_limit' for
+    errors scoped to that specific field/stream (permission errors, or a
+    persistent MondayGraphQLInternalError) — never for a platform-wide
+    API_TEMPORARILY_BLOCKED outage, which must propagate instead."""
+
+    def _make_stream(self, side_effect=None):
+        client = _make_mock_client()
+        if side_effect:
+            client.make_request.side_effect = side_effect
+        stream_cls = STREAMS["platform_api"]
+        return stream_cls(client=client)
+
+    def _make_schema_and_metadata(self):
+        schema = {"properties": {"daily_limit": {"type": "object"}, "last_updated": {"type": "string"}}}
+        field_metadata = [
+            {"breadcrumb": ["properties", "daily_limit"], "metadata": {}},
+            {"breadcrumb": ["properties", "last_updated"], "metadata": {}},
+        ]
+        return schema, field_metadata
+
+    def test_forbidden_error_prunes_daily_limit(self):
+        stream = self._make_stream(side_effect=MondayForbiddenError("403 Forbidden"))
+        schema, field_metadata = self._make_schema_and_metadata()
+        stream.prune_inaccessible_fields(schema, field_metadata)
+        self.assertNotIn("daily_limit", schema["properties"])
+        self.assertEqual(len(field_metadata), 1)
+
+    def test_graphql_internal_error_prunes_daily_limit(self):
+        stream = self._make_stream(side_effect=MondayGraphQLInternalError("INTERNAL_SERVER_ERROR"))
+        schema, field_metadata = self._make_schema_and_metadata()
+        stream.prune_inaccessible_fields(schema, field_metadata)
+        self.assertNotIn("daily_limit", schema["properties"])
+
+    def test_api_temporarily_blocked_propagates_instead_of_pruning(self):
+        """A platform-wide outage must not be mistaken for a plan restriction on
+        this specific field — it must propagate instead of silently pruning."""
+        stream = self._make_stream(side_effect=MondayApiTemporarilyBlockedError("API_TEMPORARILY_BLOCKED"))
+        schema, field_metadata = self._make_schema_and_metadata()
+        with self.assertRaises(MondayApiTemporarilyBlockedError):
+            stream.prune_inaccessible_fields(schema, field_metadata)
+        # Schema must remain untouched since the field was never confirmed inaccessible.
+        self.assertIn("daily_limit", schema["properties"])
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,9 @@ from tap_monday.client import Client, raise_for_error, get_retry_after
 from tap_monday.exceptions import (
     ERROR_CODE_EXCEPTION_MAPPING,
     MondayError,
+    MondayApiTemporarilyBlockedError,
+    MondayForbiddenError,
+    MondayGraphQLInternalError,
     MondayRateLimitError,
     MondayUnauthorizedError
 )
@@ -43,12 +46,52 @@ class TestRaiseForError(unittest.TestCase):
             {"errors": [{"message": "Internal Server Error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]},
             ERROR_CODE_EXCEPTION_MAPPING.get(401).get("raise_exception", MondayError)
         ),
+        (
+            "GraphQL 200 INTERNAL_SERVER_ERROR is retryable, not permanent",
+            200,
+            {"errors": [{"message": "Internal error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]},
+            MondayGraphQLInternalError
+        ),
+        (
+            "GraphQL 200 API_TEMPORARILY_BLOCKED is retryable, not permanent, and kept distinct "
+            "from INTERNAL_SERVER_ERROR so it is never treated as per-stream 'no access'",
+            200,
+            {"errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]},
+            MondayApiTemporarilyBlockedError
+        ),
+        (
+            "GraphQL 200 UserUnauthorizedException is a permission error",
+            200,
+            {"errors": [{"message": "User unauthorized", "extensions": {"code": "UserUnauthorizedException"}}]},
+            MondayForbiddenError
+        ),
+        (
+            "GraphQL 200 USER_ACCESS_DENIED is a permission error",
+            200,
+            {"errors": [{"message": "User access denied", "extensions": {"code": "USER_ACCESS_DENIED"}}]},
+            MondayForbiddenError
+        ),
+        (
+            "GraphQL 200 missingRequiredPermissions is a permission error",
+            200,
+            {"errors": [{"message": "Missing required permissions", "extensions": {"code": "missingRequiredPermissions"}}]},
+            MondayForbiddenError
+        ),
+        (
+            "GraphQL 200 other application errors are neither retried nor treated as no-access",
+            200,
+            {"errors": [{"message": "Invalid argument", "extensions": {"code": "InvalidArgumentException"}}]},
+            MondayError
+        ),
     ])
     def test_raise_for_error(self, name, status_code, error_json, expected_exception):
-        """Test raise_for_error raises the expected exception based on status code."""
+        """Test raise_for_error raises the exact expected exception type based on status code."""
         response = MockResponse(status_code=status_code, json_data=error_json)
-        with self.assertRaises(expected_exception):
+        with self.assertRaises(expected_exception) as ctx:
             raise_for_error(response)
+        # Use exact type (not isinstance) so, e.g., a generic MondayError case
+        # isn't accidentally satisfied by a MondayForbiddenError subclass.
+        self.assertIs(type(ctx.exception), expected_exception)
 
 
 class TestClientMakeRequest(unittest.TestCase):
@@ -98,6 +141,30 @@ class TestClientMakeRequest(unittest.TestCase):
             ERROR_CODE_EXCEPTION_MAPPING.get(401).get("raise_exception", MondayError)
         ),
         (
+            "403 Forbidden is not retried",
+            [MockResponse(403, {
+                "errors": [{"message": "Forbidden", "extensions": {"code": "UserUnauthorizedException"}}]
+            })],
+            None,
+            ERROR_CODE_EXCEPTION_MAPPING.get(403).get("raise_exception", MondayError)
+        ),
+        (
+            "GraphQL 200 permission error is not retried",
+            [MockResponse(200, {
+                "errors": [{"message": "User unauthorized", "extensions": {"code": "UserUnauthorizedException"}}]
+            })],
+            None,
+            MondayForbiddenError
+        ),
+        (
+            "GraphQL 200 other application error is not retried",
+            [MockResponse(200, {
+                "errors": [{"message": "Invalid argument", "extensions": {"code": "InvalidArgumentException"}}]
+            })],
+            None,
+            MondayError
+        ),
+        (
             "Repeated timeouts",
             [Timeout("Request timed out")] * 5,
             None,
@@ -116,6 +183,45 @@ class TestClientMakeRequest(unittest.TestCase):
             })] * 5,
             None,
             ERROR_CODE_EXCEPTION_MAPPING.get(500).get("raise_exception", MondayError)
+        ),
+        (
+            "Retry after GraphQL 200 INTERNAL_SERVER_ERROR then success",
+            [
+                MockResponse(200, {
+                    "errors": [{"message": "Internal error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]
+                }),
+                MockResponse(200, {"data": {"result": "ok"}})
+            ],
+            {"data": {"result": "ok"}},
+            None
+        ),
+        (
+            "Repeated GraphQL 200 INTERNAL_SERVER_ERROR exhausts retries",
+            [MockResponse(200, {
+                "errors": [{"message": "Internal error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]
+            })] * 5,
+            None,
+            MondayGraphQLInternalError
+        ),
+        (
+            "Retry after GraphQL 200 API_TEMPORARILY_BLOCKED then success",
+            [
+                MockResponse(200, {
+                    "errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]
+                }),
+                MockResponse(200, {"data": {"result": "ok"}})
+            ],
+            {"data": {"result": "ok"}},
+            None
+        ),
+        (
+            "Repeated GraphQL 200 API_TEMPORARILY_BLOCKED exhausts retries and raises a distinct "
+            "exception from MondayGraphQLInternalError",
+            [MockResponse(200, {
+                "errors": [{"message": "API temporarily blocked", "extensions": {"code": "API_TEMPORARILY_BLOCKED"}}]
+            })] * 5,
+            None,
+            MondayApiTemporarilyBlockedError
         ),
     ])
     def test_client_make_request(self, name, side_effects, expected_result, expected_exception):
